@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
+import type { ChangeEvent, KeyboardEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
@@ -9,28 +10,198 @@ type Message = {
   content: string;
 };
 
+type Conversation = {
+  id: string;
+  title: string;
+  messages: Message[];
+  createdAt: number;
+  updatedAt: number;
+};
+
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000';
+const STORAGE_KEY = 'ai-chat.conversations.v1';
+
+const SUGGESTIONS = [
+  '这份文档的核心内容是什么？',
+  '文本切分策略如何设置？',
+  '为什么选择 bge-m3 向量模型？',
+];
+
+/* ============ 会话存储 ============ */
+
+function createConversation(): Conversation {
+  const id =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return {
+    id,
+    title: '新对话',
+    messages: [],
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+}
+
+function loadConversations(): Conversation[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return [];
+    const data = JSON.parse(raw);
+    if (!Array.isArray(data)) return [];
+
+    return data
+      .filter((c) => c && typeof c.id === 'string' && Array.isArray(c.messages))
+      .map((c) => ({
+        id: c.id,
+        title: typeof c.title === 'string' && c.title ? c.title : '新对话',
+        createdAt: typeof c.createdAt === 'number' ? c.createdAt : Date.now(),
+        updatedAt: typeof c.updatedAt === 'number' ? c.updatedAt : Date.now(),
+        messages: c.messages.filter(
+          (m: Message) =>
+            m && (m.role === 'user' || m.role === 'ai') && typeof m.content === 'string',
+        ),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function formatTime(ts: number): string {
+  const date = new Date(ts);
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString('zh-CN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+  }
+  return date.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+}
+
+/* ============ Markdown 渲染 ============ */
+
+const MARKDOWN_COMPONENTS = {
+  table({ children }: any) {
+    return (
+      <div className="table-wrap">
+        <table>{children}</table>
+      </div>
+    );
+  },
+  code({ className, children, ...props }: any) {
+    const match = /language-(\w+)/.exec(className || '');
+    const text = String(children).replace(/\n$/, '');
+    const isBlock = !!match || text.includes('\n');
+
+    return isBlock ? (
+      <div className="code-block">
+        <SyntaxHighlighter
+          style={oneDark}
+          language={match ? match[1] : 'text'}
+          PreTag="div"
+          customStyle={{ margin: 0, borderRadius: 10, fontSize: 13, padding: 14 }}
+          {...props}
+        >
+          {text}
+        </SyntaxHighlighter>
+      </div>
+    ) : (
+      <code className={className} {...props}>
+        {children}
+      </code>
+    );
+  },
+};
+
+function MarkdownContent({ content }: { content: string }) {
+  return (
+    <div className="markdown-body">
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS as any}>
+        {content}
+      </ReactMarkdown>
+    </div>
+  );
+}
+
+/* ============ 主组件 ============ */
 
 function App() {
+  const [conversations, setConversations] = useState<Conversation[]>(() => {
+    const loaded = loadConversations();
+    return loaded.length ? loaded : [createConversation()];
+  });
+  const [activeId, setActiveId] = useState<string>(() => conversations[0].id);
   const [input, setInput] = useState('');
-  const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [documents, setDocuments] = useState<string[]>([]);
+  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [showJump, setShowJump] = useState(false);
 
   const abortControllerRef = useRef<AbortController | null>(null);
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const stickToBottomRef = useRef(true);
 
-  // 1. 自动滚动到底部
+  const activeConversation =
+    conversations.find((c) => c.id === activeId) ?? conversations[0];
+  const messages = activeConversation?.messages ?? [];
+  const sortedConversations = [...conversations].sort(
+    (a, b) => b.updatedAt - a.updatedAt,
+  );
+
+  // 1. 持久化会话（轻防抖，流式输出时不至于高频写盘）
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+    const timer = setTimeout(() => {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(conversations));
+      } catch (error) {
+        console.error('保存对话失败', error);
+      }
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [conversations]);
 
-  // 2. 获取文档列表
+  // 2. 新消息时自动滚动（仅当用户停留在底部附近）
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el || !stickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+    setShowJump(false);
+  }, [messages, activeId]);
+
+  // 3. textarea 高度自适应
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 116)}px`;
+  }, [input]);
+
+  // 4. 更新指定会话
+  const updateConversation = (
+    id: string,
+    updater: (conv: Conversation) => Conversation,
+  ) => {
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === id ? { ...updater(c), updatedAt: Date.now() } : c,
+      ),
+    );
+  };
+
+  // 5. 获取文档列表
   const fetchDocuments = async () => {
     try {
       const res = await fetch(`${API_BASE}/documents`);
       const data = await res.json();
-      setDocuments(data);
+      const list = Array.isArray(data) ? data : [];
+      setDocuments(
+        list.filter((d: unknown) => typeof d === 'string' && d.trim() !== ''),
+      );
     } catch (error) {
       console.error('获取文档列表失败', error);
     }
@@ -40,65 +211,68 @@ function App() {
     fetchDocuments();
   }, []);
 
-  // 3. 处理文件上传
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  // 6. 处理文件上传
+  const handleFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     const formData = new FormData();
     formData.append('file', file);
 
+    setUploading(true);
     try {
-      alert('正在上传并向量化文件，请稍候...');
       const res = await fetch(`${API_BASE}/upload`, {
         method: 'POST',
         body: formData,
       });
 
       if (!res.ok) throw new Error('上传失败');
-
-      alert('上传并解析成功！');
-      fetchDocuments(); // 刷新左侧文档列表
+      await fetchDocuments();
     } catch (error) {
       console.error(error);
       alert('上传失败，请检查后端控制台报错');
     } finally {
-      // 清空 input 的值，允许重复上传同名文件
-      e.target.value = '';
+      setUploading(false);
+      e.target.value = ''; // 允许重复上传同名文件
     }
   };
 
-  // 4. 统一的追加函数
+  // 7. 追加流式内容到当前会话最后一条消息
   const appendToLast = (chunk: string) => {
     if (!chunk) return;
-    setMessages((prev) => {
-      if (prev.length === 0) return prev;
-      const next = prev.slice();
-      const last = next[next.length - 1];
-      next[next.length - 1] = { ...last, content: last.content + chunk };
-      return next;
+    updateConversation(activeId, (conv) => {
+      if (conv.messages.length === 0) return conv;
+      const msgs = conv.messages.slice();
+      const last = msgs[msgs.length - 1];
+      msgs[msgs.length - 1] = { ...last, content: last.content + chunk };
+      return { ...conv, messages: msgs };
     });
   };
 
-  // 5. 发送消息（RAG 聊天）
+  // 8. 发送消息（RAG 流式聊天）
   const sendMessage = async () => {
     const userMessage = input.trim();
-    if (!userMessage || isLoading) return;
+    if (!userMessage || isLoading || !activeConversation) return;
 
     setInput('');
-
-    // 👇 核心修改：提取出当前的对话历史（排除掉即将加入的空 AI 消息）
-    const currentHistory = messages.map((msg) => ({
+    const conversationId = activeConversation.id;
+    const currentHistory = activeConversation.messages.map((msg) => ({
       role: msg.role,
       content: msg.content,
     }));
 
-    setMessages((prev) => [
-      ...prev,
-      { role: 'user', content: userMessage },
-      { role: 'ai', content: '' },
-    ]);
+    updateConversation(conversationId, (conv) => ({
+      ...conv,
+      title:
+        conv.messages.length === 0 ? userMessage.slice(0, 24) : conv.title,
+      messages: [
+        ...conv.messages,
+        { role: 'user', content: userMessage },
+        { role: 'ai', content: '' },
+      ],
+    }));
     setIsLoading(true);
+    stickToBottomRef.current = true;
 
     abortControllerRef.current = new AbortController();
 
@@ -106,7 +280,6 @@ function App() {
       const response = await fetch(`${API_BASE}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        // 👇 把 history 一起传过去
         body: JSON.stringify({
           message: userMessage,
           history: currentHistory,
@@ -160,274 +333,369 @@ function App() {
     }
   };
 
-  // 1. 新增一个删除函数
+  // 9. 删除文档
   const handleDeleteDoc = async (filename: string) => {
     if (!confirm(`确定要删除文档 ${filename} 吗？`)) return;
     try {
-      await fetch(`${API_BASE}/documents/${filename}`, { method: 'DELETE' });
-      fetchDocuments(); // 刷新列表
-    } catch (error) {
+      await fetch(`${API_BASE}/documents/${encodeURIComponent(filename)}`, {
+        method: 'DELETE',
+      });
+      fetchDocuments();
+    } catch {
       alert('删除失败');
     }
   };
 
   const stopGeneration = () => {
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
+    abortControllerRef.current?.abort();
+  };
+
+  /* ============ 会话操作 ============ */
+
+  const selectConversation = (id: string) => {
+    if (isLoading) return;
+    setActiveId(id);
+    setInput('');
+    setCopiedIndex(null);
+    stickToBottomRef.current = true;
+    setSidebarOpen(false);
+  };
+
+  const newConversation = () => {
+    if (isLoading) return;
+    // 当前已是空对话时直接复用，避免列表堆满空白会话
+    if (activeConversation && activeConversation.messages.length === 0) {
+      setSidebarOpen(false);
+      textareaRef.current?.focus();
+      return;
+    }
+    const conv = createConversation();
+    setConversations((prev) => [conv, ...prev]);
+    setActiveId(conv.id);
+    setInput('');
+    setCopiedIndex(null);
+    stickToBottomRef.current = true;
+    setSidebarOpen(false);
+    textareaRef.current?.focus();
+  };
+
+  const deleteConversation = (id: string) => {
+    if (isLoading) return;
+    const target = conversations.find((c) => c.id === id);
+    if (!target) return;
+    if (!confirm(`确定删除对话「${target.title}」吗？此操作不可恢复。`)) return;
+
+    const next = conversations.filter((c) => c.id !== id);
+    if (next.length === 0) {
+      const conv = createConversation();
+      setConversations([conv]);
+      setActiveId(conv.id);
+    } else {
+      setConversations(next);
+      if (id === activeId) {
+        const latest = [...next].sort((a, b) => b.updatedAt - a.updatedAt)[0];
+        setActiveId(latest.id);
+      }
     }
   };
 
+  const clearCurrentConversation = () => {
+    if (isLoading || !activeConversation || messages.length === 0) return;
+    if (!confirm('确定清空当前对话的全部消息吗？')) return;
+    updateConversation(activeConversation.id, (conv) => ({
+      ...conv,
+      title: '新对话',
+      messages: [],
+    }));
+    setInput('');
+    setCopiedIndex(null);
+  };
+
+  /* ============ 其他交互 ============ */
+
+  const copyMessage = async (text: string, index: number) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedIndex(index);
+      setTimeout(() => setCopiedIndex(null), 1500);
+    } catch (error) {
+      console.error('复制失败', error);
+    }
+  };
+
+  const isNearBottom = () => {
+    const el = listRef.current;
+    if (!el) return true;
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+  };
+
+  const handleScroll = () => {
+    const atBottom = isNearBottom();
+    stickToBottomRef.current = atBottom;
+    setShowJump(!atBottom);
+  };
+
+  const scrollToBottom = () => {
+    const el = listRef.current;
+    if (!el) return;
+    stickToBottomRef.current = true;
+    setShowJump(false);
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      sendMessage();
+    }
+  };
+
+  const pickSuggestion = (text: string) => {
+    setInput(text);
+    textareaRef.current?.focus();
+  };
+
   return (
-    <div
-      style={{
-        padding: '20px',
-        maxWidth: '800px',
-        margin: '0 auto',
-        fontFamily: 'sans-serif',
-      }}
-    >
-      <h2 style={{ textAlign: 'center' }}>AI 全栈聊天助手</h2>
-      {/* 顶部：知识库管理区域 */}
-      <div style={{ marginBottom: '15px' }}>
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            marginBottom: '10px',
-          }}
+    <div className="app-shell">
+      {/* 历史会话侧栏 */}
+      <aside className={`sidebar${sidebarOpen ? ' open' : ''}`}>
+        <div className="sidebar-head">
+          <span className="sidebar-title">对话记录</span>
+          <button
+            type="button"
+            className="icon-btn sidebar-close"
+            onClick={() => setSidebarOpen(false)}
+            aria-label="收起侧栏"
+          >
+            ×
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className="new-chat-btn"
+          onClick={newConversation}
+          disabled={isLoading}
         >
-          <strong style={{ fontSize: '16px' }}>📚 知识库管理</strong>
-          <label
-            style={{
-              cursor: 'pointer',
-              background: '#10b981',
-              color: 'white',
-              padding: '6px 12px',
-              borderRadius: '6px',
-              fontSize: '14px',
-            }}
-          >
-            + 上传文档 (.txt / .pdf)
-            <input
-              type="file"
-              accept=".txt,.pdf"
-              onChange={handleFileUpload}
-              style={{ display: 'none' }}
-            />
-          </label>
-        </div>
+          ＋ 新建对话
+        </button>
 
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
-          {documents.length === 0 && (
-            <span style={{ color: '#9ca3af', fontSize: '14px' }}>
-              暂无文档，请先上传
-            </span>
-          )}
-          {documents.map((doc) => (
-            <div
-              key={doc}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                background: '#eff6ff',
-                border: '1px solid #bfdbfe',
-                padding: '4px 10px',
-                borderRadius: '20px',
-                fontSize: '13px',
-                color: '#1e3a8a',
-              }}
-            >
-              {doc}
-              <span
-                onClick={() => handleDeleteDoc(doc)}
-                style={{
-                  cursor: 'pointer',
-                  color: '#ef4444',
-                  fontWeight: 'bold',
-                }}
-                title="删除文档"
+        <div className="conv-list">
+          {sortedConversations.map((conv) => {
+            const turns = conv.messages.filter((m) => m.role === 'user').length;
+            return (
+              <div
+                key={conv.id}
+                className={`conv-item${conv.id === activeId ? ' active' : ''}`}
               >
-                ×
-              </span>
-            </div>
-          ))}
-        </div>
-      </div>
-      {/* 聊天记录区域 */}
-      <div
-        style={{
-          border: '1px solid #e5e7eb',
-          borderRadius: '8px',
-          height: '500px',
-          overflowY: 'auto',
-          padding: '20px',
-          backgroundColor: '#f9fafb',
-          display: 'flex',
-          flexDirection: 'column',
-        }}
-      >
-        {messages.length === 0 && (
-          <div
-            style={{
-              color: '#9ca3af',
-              textAlign: 'center',
-              marginTop: '200px',
-            }}
-          >
-            上传文档后，问我任何相关问题吧！
-          </div>
-        )}
-
-        {messages.map((msg, index) => (
-          <div
-            key={index}
-            style={{
-              display: 'flex',
-              justifyContent: msg.role === 'user' ? 'flex-end' : 'flex-start',
-              marginBottom: '15px',
-            }}
-          >
-            <div
-              style={{
-                background: msg.role === 'user' ? '#3b82f6' : '#ffffff',
-                color: msg.role === 'user' ? '#ffffff' : '#1f2937',
-                padding: '10px 15px',
-                borderRadius: '12px',
-                maxWidth: '70%',
-                boxShadow:
-                  msg.role === 'ai' ? '0 1px 2px rgba(0,0,0,0.05)' : 'none',
-                whiteSpace: msg.role === 'user' ? 'pre-wrap' : 'normal',
-                lineHeight: '1.5',
-                overflowWrap: 'anywhere',
-              }}
-            >
-              {msg.role === 'ai' ? (
-                <ReactMarkdown
-                  remarkPlugins={[remarkGfm]}
-                  components={{
-                    table({ children }) {
-                      return (
-                        <div style={{ overflowX: 'auto' }}>
-                          <table
-                            style={{
-                              borderCollapse: 'collapse',
-                              width: '100%',
-                              margin: '10px 0',
-                            }}
-                          >
-                            {children}
-                          </table>
-                        </div>
-                      );
-                    },
-                    th({ children }) {
-                      return (
-                        <th
-                          style={{
-                            border: '1px solid #d1d5db',
-                            padding: '8px',
-                            backgroundColor: '#f3f4f6',
-                            textAlign: 'left',
-                          }}
-                        >
-                          {children}
-                        </th>
-                      );
-                    },
-                    td({ children }) {
-                      return (
-                        <td
-                          style={{
-                            border: '1px solid #d1d5db',
-                            padding: '8px',
-                          }}
-                        >
-                          {children}
-                        </td>
-                      );
-                    },
-                    code({ className, children, ...props }: any) {
-                      const match = /language-(\w+)/.exec(className || '');
-                      const text = String(children).replace(/\n$/, '');
-                      const isBlock = !!match || text.includes('\n');
-
-                      return isBlock ? (
-                        <SyntaxHighlighter
-                          style={oneDark}
-                          language={match ? match[1] : 'text'}
-                          PreTag="div"
-                          {...props}
-                        >
-                          {text}
-                        </SyntaxHighlighter>
-                      ) : (
-                        <code className={className} {...props}>
-                          {children}
-                        </code>
-                      );
-                    },
-                  }}
+                <button
+                  type="button"
+                  className="conv-main"
+                  onClick={() => selectConversation(conv.id)}
+                  disabled={isLoading && conv.id !== activeId}
+                  title={conv.title}
                 >
-                  {msg.content}
-                </ReactMarkdown>
-              ) : (
-                msg.content
+                  <span className="conv-title">{conv.title}</span>
+                  <span className="conv-meta">
+                    {turns > 0 ? `${turns} 轮 · ` : ''}
+                    {formatTime(conv.updatedAt)}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="conv-delete"
+                  onClick={() => deleteConversation(conv.id)}
+                  disabled={isLoading}
+                  title="删除对话"
+                  aria-label={`删除对话 ${conv.title}`}
+                >
+                  ×
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        <button
+          type="button"
+          className="clear-btn"
+          onClick={clearCurrentConversation}
+          disabled={isLoading || messages.length === 0}
+        >
+          清空当前对话
+        </button>
+      </aside>
+
+      {sidebarOpen && (
+        <div className="sidebar-mask" onClick={() => setSidebarOpen(false)} />
+      )}
+
+      <div className="app">
+        <header className="app-header">
+          <button
+            type="button"
+            className="icon-btn menu-btn"
+            onClick={() => setSidebarOpen(true)}
+            aria-label="打开对话记录"
+          >
+            ☰
+          </button>
+          <h1>AI 全栈聊天助手</h1>
+          <p className="app-subtitle">基于 RAG 的知识库问答 · 流式输出</p>
+        </header>
+
+        {/* 知识库管理 */}
+        <section className="kb-panel">
+          <div className="kb-head">
+            <div className="kb-title">
+              <span className="kb-icon">📚</span>
+              <span>知识库管理</span>
+              {documents.length > 0 && (
+                <span className="kb-count">{documents.length}</span>
               )}
             </div>
+            <label className={`upload-btn${uploading ? ' is-busy' : ''}`}>
+              {uploading ? '上传中…' : '+ 上传文档'}
+              <input
+                type="file"
+                accept=".txt,.pdf"
+                onChange={handleFileUpload}
+                disabled={uploading}
+              />
+            </label>
           </div>
-        ))}
-        <div ref={bottomRef} />
-      </div>
-      {/* 输入区域 */}
-      <div style={{ marginTop: '20px', display: 'flex', gap: '10px' }}>
-        <input
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && sendMessage()}
-          placeholder="输入你的问题... (按 Enter 发送)"
-          style={{
-            flex: 1,
-            padding: '12px',
-            borderRadius: '8px',
-            border: '1px solid #d1d5db',
-            fontSize: '16px',
-            outline: 'none',
-          }}
-          disabled={isLoading}
-        />
-        {isLoading ? (
-          <button
-            onClick={stopGeneration}
-            style={{
-              padding: '12px 24px',
-              background: '#ef4444',
-              color: 'white',
-              border: 'none',
-              borderRadius: '8px',
-              cursor: 'pointer',
-              fontSize: '16px',
-            }}
-          >
-            停止
-          </button>
-        ) : (
-          <button
-            onClick={sendMessage}
-            style={{
-              padding: '12px 24px',
-              background: '#3b82f6',
-              color: 'white',
-              border: 'none',
-              borderRadius: '8px',
-              cursor: 'pointer',
-              fontSize: '16px',
-            }}
-          >
-            发送
-          </button>
-        )}
+
+          <div className="doc-list">
+            {documents.length === 0 ? (
+              <span className="doc-empty">暂无文档，请先上传 .txt 或 .pdf 文件</span>
+            ) : (
+              documents.map((doc) => (
+                <span key={doc} className="doc-chip" title={doc}>
+                  <span className="doc-name">{doc}</span>
+                  <button
+                    type="button"
+                    className="doc-remove"
+                    onClick={() => handleDeleteDoc(doc)}
+                    title="删除文档"
+                    aria-label={`删除 ${doc}`}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))
+            )}
+          </div>
+        </section>
+
+        {/* 聊天记录 */}
+        <div className="chat-wrap">
+          <main className="chat" ref={listRef} onScroll={handleScroll}>
+          {messages.length === 0 ? (
+            <div className="empty">
+              <div className="empty-icon">💬</div>
+              <p className="empty-text">上传文档后，问我任何相关问题吧</p>
+              <div className="suggestions">
+                {SUGGESTIONS.map((text) => (
+                  <button
+                    type="button"
+                    key={text}
+                    className="suggestion"
+                    onClick={() => pickSuggestion(text)}
+                  >
+                    {text}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            messages.map((msg, index) => {
+              const isLast = index === messages.length - 1;
+              const isStreaming = isLoading && isLast;
+              const isThinking = isStreaming && !msg.content;
+
+              if (msg.role === 'user') {
+                return (
+                  <div className="msg-row user" key={index}>
+                    <div className="bubble user">{msg.content}</div>
+                  </div>
+                );
+              }
+
+              return (
+                <div className="msg-row ai" key={index}>
+                  <div className="avatar">AI</div>
+                  <div className="bubble ai">
+                    {isThinking ? (
+                      <div className="typing" aria-label="正在思考">
+                        <i />
+                        <i />
+                        <i />
+                      </div>
+                    ) : (
+                      <>
+                        <MarkdownContent content={msg.content} />
+                        {isStreaming && <span className="caret" />}
+                        {!isStreaming && (
+                          <div className="msg-tools">
+                            <button
+                              type="button"
+                              className="copy-btn"
+                              onClick={() => copyMessage(msg.content, index)}
+                            >
+                              {copiedIndex === index ? '✓ 已复制' : '⧉ 复制'}
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+          </main>
+
+          {showJump && (
+            <button
+              type="button"
+              className="jump-btn"
+              onClick={scrollToBottom}
+              aria-label="回到底部"
+            >
+              ↓ 回到底部
+            </button>
+          )}
+        </div>
+
+        {/* 输入区域 */}
+        <footer className="composer">
+          <textarea
+            ref={textareaRef}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder="输入你的问题…（Enter 发送，Shift + Enter 换行）"
+            rows={1}
+          />
+          {isLoading ? (
+            <button
+              type="button"
+              className="action-btn stop"
+              onClick={stopGeneration}
+            >
+              停止
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="action-btn send"
+              onClick={sendMessage}
+              disabled={!input.trim()}
+            >
+              发送
+            </button>
+          )}
+        </footer>
       </div>
     </div>
   );
