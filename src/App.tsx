@@ -2,12 +2,32 @@ import { useState, useRef, useEffect } from 'react';
 import type { ChangeEvent, KeyboardEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import rehypeRaw from 'rehype-raw';
+import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
+
+type Citation = {
+  id: number;
+  filename: string;
+  snippet?: string;
+  page?: number;
+};
+
+// rehype-sanitize 白名单：仅额外放行 <cite data-id>，其余 HTML 一律过滤，防止 XSS
+const sanitizeSchema = {
+  ...defaultSchema,
+  tagNames: [...(defaultSchema.tagNames ?? []), 'cite'],
+  attributes: {
+    ...defaultSchema.attributes,
+    cite: ['dataId'],
+  },
+};
 
 type Message = {
   role: 'user' | 'ai';
   content: string;
+  citations?: Citation[];
 };
 
 type Conversation = {
@@ -115,11 +135,49 @@ const MARKDOWN_COMPONENTS = {
   },
 };
 
-function MarkdownContent({ content }: { content: string }) {
+function MarkdownContent({
+  content,
+  citations,
+}: {
+  content: string;
+  citations: Citation[];
+}) {
+  const citeMap = new Map<number, Citation>(citations.map((c) => [c.id, c]));
+
+  // 把正文中的 [n] 引用标记替换为可渲染的 <cite> 标签（仅替换真实存在于 citations 中的编号）
+  const processed =
+    citations.length > 0
+      ? content.replace(/\[(\d+)\](?![(:])/g, (match, idStr: string) => {
+          const id = Number(idStr);
+          if (citeMap.has(id)) return `<cite data-id="${id}">[${id}]</cite>`;
+          return match;
+        })
+      : content;
+
+  const components = {
+    ...MARKDOWN_COMPONENTS,
+    cite: ({ node }: any) => {
+      const id = Number(node?.properties?.dataId);
+      const cite = citeMap.get(id);
+      return (
+        <span
+          className="cite-ref"
+          title={cite ? `[${id}] ${cite.filename}` : `[${id}]`}
+        >
+          [{id}]
+        </span>
+      );
+    },
+  };
+
   return (
     <div className="markdown-body">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS as any}>
-        {content}
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        rehypePlugins={[rehypeRaw, [rehypeSanitize, sanitizeSchema]]}
+        components={components as any}
+      >
+        {processed}
       </ReactMarkdown>
     </div>
   );
@@ -140,11 +198,16 @@ function App() {
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showJump, setShowJump] = useState(false);
+  const [isNearBottom, setIsNearBottom] = useState(true);
+  const [isInterrupted, setIsInterrupted] = useState(false);
+  const [citationModal, setCitationModal] = useState<{
+    filename: string;
+    cites: Citation[];
+  } | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const stickToBottomRef = useRef(true);
 
   const activeConversation =
     conversations.find((c) => c.id === activeId) ?? conversations[0];
@@ -168,10 +231,10 @@ function App() {
   // 2. 新消息时自动滚动（仅当用户停留在底部附近）
   useEffect(() => {
     const el = listRef.current;
-    if (!el || !stickToBottomRef.current) return;
+    if (!el || !isNearBottom) return;
     el.scrollTop = el.scrollHeight;
     setShowJump(false);
-  }, [messages, activeId]);
+  }, [messages, activeId, isNearBottom]);
 
   // 3. textarea 高度自适应
   useEffect(() => {
@@ -249,12 +312,65 @@ function App() {
     });
   };
 
+  const readChatStream = async (response: Response) => {
+    if (!response.body) throw new Error('No response body');
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split('\n\n');
+      buffer = frames.pop() || '';
+
+      for (const frame of frames) {
+        const line = frame.trim();
+        if (!line.startsWith('data:')) continue;
+
+        const raw = line.slice(5).trim();
+        if (raw === '[DONE]') {
+          setIsInterrupted(false);
+          setIsLoading(false);
+          return;
+        }
+
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed?.type === 'citations') {
+            const data = Array.isArray(parsed.data) ? parsed.data : [];
+            updateConversation(activeId, (conv) => {
+              if (conv.messages.length === 0) return conv;
+              const msgs = conv.messages.slice();
+              const last = msgs[msgs.length - 1];
+              if (last && last.role === 'ai') {
+                msgs[msgs.length - 1] = { ...last, citations: data };
+              }
+              return { ...conv, messages: msgs };
+            });
+            continue;
+          }
+          if (parsed && typeof parsed.v === 'string') {
+            appendToLast(parsed.v);
+          } else if (typeof parsed === 'string') {
+            appendToLast(parsed);
+          }
+        } catch {
+          appendToLast(raw);
+        }
+      }
+    }
+  };
+
   // 8. 发送消息（RAG 流式聊天）
   const sendMessage = async () => {
     const userMessage = input.trim();
     if (!userMessage || isLoading || !activeConversation) return;
 
     setInput('');
+    setIsInterrupted(false);
     const conversationId = activeConversation.id;
     const currentHistory = activeConversation.messages.map((msg) => ({
       role: msg.role,
@@ -272,7 +388,7 @@ function App() {
       ],
     }));
     setIsLoading(true);
-    stickToBottomRef.current = true;
+    setIsNearBottom(true);
 
     abortControllerRef.current = new AbortController();
 
@@ -287,46 +403,13 @@ function App() {
         signal: abortControllerRef.current.signal,
       });
 
-      if (!response.body) throw new Error('No response body');
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const frames = buffer.split('\n\n');
-        buffer = frames.pop() || '';
-
-        for (const frame of frames) {
-          const line = frame.trim();
-          if (!line.startsWith('data:')) continue;
-
-          const raw = line.slice(5).trim();
-          if (raw === '[DONE]') {
-            setIsLoading(false);
-            return;
-          }
-
-          let chunk = raw;
-          try {
-            const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed.v === 'string') chunk = parsed.v;
-          } catch {
-            // 兼容非 JSON 格式
-          }
-          appendToLast(chunk);
-        }
-      }
+      await readChatStream(response);
     } catch (error: any) {
       if (error.name === 'AbortError') {
         console.log('用户中断了生成');
       } else {
         console.error('请求出错:', error);
-        appendToLast('\n\n> ⚠️ 网络错误，请检查后端是否已启动。');
+        appendToLast('\n\n> ⚠️ 服务连接失败，请稍后重试。');
       }
     } finally {
       setIsLoading(false);
@@ -347,7 +430,45 @@ function App() {
   };
 
   const stopGeneration = () => {
-    abortControllerRef.current?.abort();
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      setIsInterrupted(true);
+    }
+  };
+
+  const continueGeneration = async () => {
+    if (isLoading || messages.length === 0 || !activeConversation) return;
+    setIsInterrupted(false);
+
+    const currentHistory = activeConversation.messages.map((msg) => ({
+      role: msg.role,
+      content: msg.content,
+    }));
+
+    setIsLoading(true);
+    setIsNearBottom(true);
+    abortControllerRef.current = new AbortController();
+
+    try {
+      const response = await fetch(`${API_BASE}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: '[CONTINUE_GENERATION]',
+          history: currentHistory,
+        }),
+        signal: abortControllerRef.current.signal,
+      });
+
+      await readChatStream(response);
+    } catch (error: any) {
+      if (error.name !== 'AbortError') {
+        console.error('继续生成出错:', error);
+        appendToLast('\n\n> ⚠️ 继续生成失败。');
+      }
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   /* ============ 会话操作 ============ */
@@ -357,7 +478,8 @@ function App() {
     setActiveId(id);
     setInput('');
     setCopiedIndex(null);
-    stickToBottomRef.current = true;
+    setIsNearBottom(true);
+    setIsInterrupted(false);
     setSidebarOpen(false);
   };
 
@@ -374,7 +496,8 @@ function App() {
     setActiveId(conv.id);
     setInput('');
     setCopiedIndex(null);
-    stickToBottomRef.current = true;
+    setIsNearBottom(true);
+    setIsInterrupted(false);
     setSidebarOpen(false);
     textareaRef.current?.focus();
   };
@@ -409,6 +532,7 @@ function App() {
     }));
     setInput('');
     setCopiedIndex(null);
+    setIsInterrupted(false);
   };
 
   /* ============ 其他交互 ============ */
@@ -423,22 +547,22 @@ function App() {
     }
   };
 
-  const isNearBottom = () => {
+  const checkNearBottom = () => {
     const el = listRef.current;
     if (!el) return true;
     return el.scrollHeight - el.scrollTop - el.clientHeight < 96;
   };
 
   const handleScroll = () => {
-    const atBottom = isNearBottom();
-    stickToBottomRef.current = atBottom;
+    const atBottom = checkNearBottom();
+    setIsNearBottom(atBottom);
     setShowJump(!atBottom);
   };
 
   const scrollToBottom = () => {
     const el = listRef.current;
     if (!el) return;
-    stickToBottomRef.current = true;
+    setIsNearBottom(true);
     setShowJump(false);
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   };
@@ -613,6 +737,17 @@ function App() {
               const isStreaming = isLoading && isLast;
               const isThinking = isStreaming && !msg.content;
 
+              // 按文件名去重，并保留每个文件对应的完整引用对象
+              const groupedCitations = msg.citations
+                ? Array.from(
+                    msg.citations.reduce((acc, c) => {
+                      if (!acc.has(c.filename)) acc.set(c.filename, []);
+                      acc.get(c.filename)!.push(c);
+                      return acc;
+                    }, new Map<string, Citation[]>()),
+                  )
+                : [];
+
               if (msg.role === 'user') {
                 return (
                   <div className="msg-row user" key={index}>
@@ -633,10 +768,44 @@ function App() {
                       </div>
                     ) : (
                       <>
-                        <MarkdownContent content={msg.content} />
+                        <MarkdownContent content={msg.content} citations={msg.citations ?? []} />
                         {isStreaming && <span className="caret" />}
+                        {/* 渲染引用来源（按文件名去重展示） */}
+                        {groupedCitations.length > 0 && (
+                          <div className="citations">
+                            <span className="citations-label">📎 参考来源</span>
+                            {groupedCitations.map(([filename, cites]) => (
+                              <button
+                                key={filename}
+                                type="button"
+                                className="citation-chip"
+                                title={`${filename}（引用编号：${cites
+                                  .map((c) => c.id)
+                                  .join('、')}）`}
+                                onClick={() =>
+                                  setCitationModal({ filename, cites })
+                                }
+                              >
+                                <span className="citation-icon">📄</span>
+                                <span className="citation-name">{filename}</span>
+                                {cites.length > 1 && (
+                                  <span className="citation-count">{cites.length}</span>
+                                )}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                         {!isStreaming && (
                           <div className="msg-tools">
+                            {isInterrupted && isLast && (
+                              <button
+                                type="button"
+                                className="continue-btn"
+                                onClick={continueGeneration}
+                              >
+                                ▶ 继续生成
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="copy-btn"
@@ -655,17 +824,17 @@ function App() {
           )}
           </main>
 
-          {showJump && (
-            <button
-              type="button"
-              className="jump-btn"
-              onClick={scrollToBottom}
-              aria-label="回到底部"
-            >
-              ↓ 回到底部
-            </button>
-          )}
-        </div>
+        {showJump && (
+          <button
+            type="button"
+            className="jump-btn"
+            onClick={scrollToBottom}
+            aria-label="回到底部"
+          >
+            ↓ 回到底部
+          </button>
+        )}
+      </div>
 
         {/* 输入区域 */}
         <footer className="composer">
@@ -697,6 +866,42 @@ function App() {
           )}
         </footer>
       </div>
+
+      {/* 引用来源弹窗 */}
+      {citationModal && (
+        <div className="modal-mask" onClick={() => setCitationModal(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span className="modal-title">📄 {citationModal.filename}</span>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setCitationModal(null)}
+                aria-label="关闭"
+              >
+                ×
+              </button>
+            </div>
+            <div className="modal-body">
+              {citationModal.cites.map((c) => (
+                <div className="snippet" key={c.id}>
+                  <div className="snippet-head">
+                    <span className="snippet-id">[{c.id}]</span>
+                    {c.page != null && (
+                      <span className="snippet-page">第 {c.page} 页</span>
+                    )}
+                  </div>
+                  {c.snippet ? (
+                    <p className="snippet-text">{c.snippet}</p>
+                  ) : (
+                    <p className="snippet-empty">（暂无原文片段）</p>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
