@@ -28,6 +28,7 @@ type Message = {
   role: 'user' | 'ai';
   content: string;
   citations?: Citation[];
+  error?: string;
 };
 
 type Conversation = {
@@ -138,9 +139,11 @@ const MARKDOWN_COMPONENTS = {
 function MarkdownContent({
   content,
   citations,
+  onCiteClick,
 }: {
   content: string;
   citations: Citation[];
+  onCiteClick?: (citation: Citation) => void;
 }) {
   const citeMap = new Map<number, Citation>(citations.map((c) => [c.id, c]));
 
@@ -160,12 +163,14 @@ function MarkdownContent({
       const id = Number(node?.properties?.dataId);
       const cite = citeMap.get(id);
       return (
-        <span
+        <button
+          type="button"
           className="cite-ref"
           title={cite ? `[${id}] ${cite.filename}` : `[${id}]`}
+          onClick={cite ? () => onCiteClick?.(cite) : undefined}
         >
           [{id}]
-        </span>
+        </button>
       );
     },
   };
@@ -204,6 +209,8 @@ function App() {
     filename: string;
     cites: Citation[];
   } | null>(null);
+  const [kbOpen, setKbOpen] = useState(false);
+  const [convSearch, setConvSearch] = useState('');
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -215,6 +222,32 @@ function App() {
   const sortedConversations = [...conversations].sort(
     (a, b) => b.updatedAt - a.updatedAt,
   );
+
+  // 搜索过滤
+  const keyword = convSearch.trim().toLowerCase();
+  const filteredConversations = keyword
+    ? sortedConversations.filter((c) => c.title.toLowerCase().includes(keyword))
+    : sortedConversations;
+
+  // 按「今天 / 昨天 / 更早」分组
+  const groupedConversations = (() => {
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const yesterday = new Date(today.getTime() - 86400000);
+    const groups: { label: string; items: Conversation[] }[] = [
+      { label: '今天', items: [] },
+      { label: '昨天', items: [] },
+      { label: '更早', items: [] },
+    ];
+    for (const c of filteredConversations) {
+      const d = new Date(c.updatedAt);
+      const day = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+      if (day >= today) groups[0].items.push(c);
+      else if (day >= yesterday) groups[1].items.push(c);
+      else groups[2].items.push(c);
+    }
+    return groups.filter((g) => g.items.length > 0);
+  })();
 
   // 1. 持久化会话（轻防抖，流式输出时不至于高频写盘）
   useEffect(() => {
@@ -312,6 +345,17 @@ function App() {
     });
   };
 
+  // 7.1 把错误记录到最后一条消息（不写入正文，便于独立展示与重试）
+  const setLastError = (message: string) => {
+    updateConversation(activeId, (conv) => {
+      if (conv.messages.length === 0) return conv;
+      const msgs = conv.messages.slice();
+      const last = msgs[msgs.length - 1];
+      msgs[msgs.length - 1] = { ...last, error: message };
+      return { ...conv, messages: msgs };
+    });
+  };
+
   const readChatStream = async (response: Response) => {
     if (!response.body) throw new Error('No response body');
     const reader = response.body.getReader();
@@ -340,7 +384,14 @@ function App() {
         try {
           const parsed = JSON.parse(raw);
           if (parsed?.type === 'citations') {
-            const data = Array.isArray(parsed.data) ? parsed.data : [];
+            // 过滤空文件名 / 非法编号的引用，避免出现空白芯片
+            const data = (Array.isArray(parsed.data) ? parsed.data : []).filter(
+              (c: any) =>
+                c &&
+                typeof c.id === 'number' &&
+                typeof c.filename === 'string' &&
+                c.filename.trim() !== '',
+            );
             updateConversation(activeId, (conv) => {
               if (conv.messages.length === 0) return conv;
               const msgs = conv.messages.slice();
@@ -365,17 +416,12 @@ function App() {
   };
 
   // 8. 发送消息（RAG 流式聊天）
-  const sendMessage = async () => {
-    const userMessage = input.trim();
-    if (!userMessage || isLoading || !activeConversation) return;
-
-    setInput('');
-    setIsInterrupted(false);
+  const sendRequest = async (
+    userMessage: string,
+    history: { role: string; content: string }[],
+  ) => {
     const conversationId = activeConversation.id;
-    const currentHistory = activeConversation.messages.map((msg) => ({
-      role: msg.role,
-      content: msg.content,
-    }));
+    setIsInterrupted(false);
 
     updateConversation(conversationId, (conv) => ({
       ...conv,
@@ -383,23 +429,19 @@ function App() {
         conv.messages.length === 0 ? userMessage.slice(0, 24) : conv.title,
       messages: [
         ...conv.messages,
-        { role: 'user', content: userMessage },
-        { role: 'ai', content: '' },
+        { role: 'user' as const, content: userMessage },
+        { role: 'ai' as const, content: '' },
       ],
     }));
     setIsLoading(true);
     setIsNearBottom(true);
-
     abortControllerRef.current = new AbortController();
 
     try {
       const response = await fetch(`${API_BASE}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: userMessage,
-          history: currentHistory,
-        }),
+        body: JSON.stringify({ message: userMessage, history }),
         signal: abortControllerRef.current.signal,
       });
 
@@ -409,11 +451,22 @@ function App() {
         console.log('用户中断了生成');
       } else {
         console.error('请求出错:', error);
-        appendToLast('\n\n> ⚠️ 服务连接失败，请稍后重试。');
+        setLastError('服务连接失败，请确认后端已启动后重试');
       }
     } finally {
       setIsLoading(false);
     }
+  };
+
+  const sendMessage = () => {
+    const userMessage = input.trim();
+    if (!userMessage || isLoading || !activeConversation) return;
+    setInput('');
+    const history = activeConversation.messages.map((msg) => ({
+      role: msg.role,
+      content: msg.content,
+    }));
+    void sendRequest(userMessage, history);
   };
 
   // 9. 删除文档
@@ -436,15 +489,16 @@ function App() {
     }
   };
 
-  const continueGeneration = async () => {
-    if (isLoading || messages.length === 0 || !activeConversation) return;
+  const continueRequest = async (
+    history: { role: string; content: string }[],
+  ) => {
     setIsInterrupted(false);
 
-    const currentHistory = activeConversation.messages.map((msg) => ({
-      role: msg.role,
-      content: msg.content,
+    // 追加一条空 AI 消息用于接收续写内容
+    updateConversation(activeConversation.id, (conv) => ({
+      ...conv,
+      messages: [...conv.messages, { role: 'ai', content: '' }],
     }));
-
     setIsLoading(true);
     setIsNearBottom(true);
     abortControllerRef.current = new AbortController();
@@ -455,7 +509,7 @@ function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: '[CONTINUE_GENERATION]',
-          history: currentHistory,
+          history,
         }),
         signal: abortControllerRef.current.signal,
       });
@@ -464,10 +518,50 @@ function App() {
     } catch (error: any) {
       if (error.name !== 'AbortError') {
         console.error('继续生成出错:', error);
-        appendToLast('\n\n> ⚠️ 继续生成失败。');
+        setLastError('继续生成失败，请重试');
       }
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const continueGeneration = () => {
+    if (isLoading || messages.length === 0 || !activeConversation) return;
+    const history = activeConversation.messages.map((msg) => ({
+      role: msg.role,
+      content: msg.content,
+    }));
+    void continueRequest(history);
+  };
+
+  // 9.1 重试失败的消息：区分「重发问题」与「继续生成」两种场景
+  const retry = () => {
+    if (isLoading || !activeConversation) return;
+    const msgs = activeConversation.messages;
+    const last = msgs[msgs.length - 1];
+    if (!last || last.role !== 'ai' || !last.error) return;
+
+    // 失败消息之前的所有消息（不含失败的那条空 AI 消息）
+    const prevMsgs = msgs.slice(0, -1);
+    // 判断失败消息是否紧跟一条用户消息 → 是则为「发送失败」，重发该问题
+    const lastUserIdx = prevMsgs.map((m) => m.role).lastIndexOf('user');
+    const prevIsUser = lastUserIdx === prevMsgs.length - 1;
+
+    // 先移除失败的 AI 消息
+    updateConversation(activeConversation.id, (conv) => ({
+      ...conv,
+      messages: conv.messages.slice(0, -1),
+    }));
+
+    if (prevIsUser && lastUserIdx >= 0) {
+      const question = prevMsgs[lastUserIdx].content;
+      const history = prevMsgs
+        .slice(0, lastUserIdx)
+        .map((m) => ({ role: m.role, content: m.content }));
+      void sendRequest(question, history);
+    } else {
+      const history = prevMsgs.map((m) => ({ role: m.role, content: m.content }));
+      void continueRequest(history);
     }
   };
 
@@ -584,7 +678,10 @@ function App() {
       {/* 历史会话侧栏 */}
       <aside className={`sidebar${sidebarOpen ? ' open' : ''}`}>
         <div className="sidebar-head">
-          <span className="sidebar-title">对话记录</span>
+          <div className="sidebar-brand">
+            <span className="brand-title">AI 全栈聊天助手</span>
+            <span className="brand-sub">RAG 知识库问答</span>
+          </div>
           <button
             type="button"
             className="icon-btn sidebar-close"
@@ -594,6 +691,14 @@ function App() {
             ×
           </button>
         </div>
+
+        <input
+          type="text"
+          className="conv-search"
+          placeholder="搜索对话…"
+          value={convSearch}
+          onChange={(e) => setConvSearch(e.target.value)}
+        />
 
         <button
           type="button"
@@ -605,39 +710,48 @@ function App() {
         </button>
 
         <div className="conv-list">
-          {sortedConversations.map((conv) => {
-            const turns = conv.messages.filter((m) => m.role === 'user').length;
-            return (
-              <div
-                key={conv.id}
-                className={`conv-item${conv.id === activeId ? ' active' : ''}`}
-              >
-                <button
-                  type="button"
-                  className="conv-main"
-                  onClick={() => selectConversation(conv.id)}
-                  disabled={isLoading && conv.id !== activeId}
-                  title={conv.title}
-                >
-                  <span className="conv-title">{conv.title}</span>
-                  <span className="conv-meta">
-                    {turns > 0 ? `${turns} 轮 · ` : ''}
-                    {formatTime(conv.updatedAt)}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="conv-delete"
-                  onClick={() => deleteConversation(conv.id)}
-                  disabled={isLoading}
-                  title="删除对话"
-                  aria-label={`删除对话 ${conv.title}`}
-                >
-                  ×
-                </button>
+          {groupedConversations.length === 0 ? (
+            <div className="conv-empty">未找到相关对话</div>
+          ) : (
+            groupedConversations.map((group) => (
+              <div className="conv-group" key={group.label}>
+                <div className="conv-group-label">{group.label}</div>
+                {group.items.map((conv) => {
+                  const turns = conv.messages.filter((m) => m.role === 'user').length;
+                  return (
+                    <div
+                      key={conv.id}
+                      className={`conv-item${conv.id === activeId ? ' active' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        className="conv-main"
+                        onClick={() => selectConversation(conv.id)}
+                        disabled={isLoading && conv.id !== activeId}
+                        title={conv.title}
+                      >
+                        <span className="conv-title">{conv.title}</span>
+                        <span className="conv-meta">
+                          {turns > 0 ? `${turns} 轮 · ` : ''}
+                          {formatTime(conv.updatedAt)}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="conv-delete"
+                        onClick={() => deleteConversation(conv.id)}
+                        disabled={isLoading}
+                        title="删除对话"
+                        aria-label={`删除对话 ${conv.title}`}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
-            );
-          })}
+            ))
+          )}
         </div>
 
         <button
@@ -655,7 +769,8 @@ function App() {
       )}
 
       <div className="app">
-        <header className="app-header">
+        {/* 顶部工具条：移动端菜单 + 知识库折叠开关 */}
+        <div className="app-toolbar">
           <button
             type="button"
             className="icon-btn menu-btn"
@@ -664,30 +779,39 @@ function App() {
           >
             ☰
           </button>
-          <h1>AI 全栈聊天助手</h1>
-          <p className="app-subtitle">基于 RAG 的知识库问答 · 流式输出</p>
-        </header>
+          <button
+            type="button"
+            className="kb-toggle"
+            onClick={() => setKbOpen((v) => !v)}
+            aria-expanded={kbOpen}
+          >
+            <span className="kb-icon">📚</span>
+            <span>知识库</span>
+            {documents.length > 0 && (
+              <span className="kb-count">{documents.length}</span>
+            )}
+            <span className={`kb-arrow${kbOpen ? ' open' : ''}`}>▸</span>
+          </button>
+        </div>
 
-        {/* 知识库管理 */}
-        <section className="kb-panel">
-          <div className="kb-head">
-            <div className="kb-title">
-              <span className="kb-icon">📚</span>
-              <span>知识库管理</span>
-              {documents.length > 0 && (
-                <span className="kb-count">{documents.length}</span>
-              )}
+        {/* 知识库管理（默认折叠） */}
+        {kbOpen && (
+          <section className="kb-panel">
+            <div className="kb-head">
+              <span className="kb-title">
+                <span className="kb-icon">📚</span>
+                <span>已上传 {documents.length} 个文档</span>
+              </span>
+              <label className={`upload-btn${uploading ? ' is-busy' : ''}`}>
+                {uploading ? '上传中…' : '+ 上传文档'}
+                <input
+                  type="file"
+                  accept=".txt,.pdf"
+                  onChange={handleFileUpload}
+                  disabled={uploading}
+                />
+              </label>
             </div>
-            <label className={`upload-btn${uploading ? ' is-busy' : ''}`}>
-              {uploading ? '上传中…' : '+ 上传文档'}
-              <input
-                type="file"
-                accept=".txt,.pdf"
-                onChange={handleFileUpload}
-                disabled={uploading}
-              />
-            </label>
-          </div>
 
           <div className="doc-list">
             {documents.length === 0 ? (
@@ -710,6 +834,7 @@ function App() {
             )}
           </div>
         </section>
+        )}
 
         {/* 聊天记录 */}
         <div className="chat-wrap">
@@ -768,10 +893,31 @@ function App() {
                       </div>
                     ) : (
                       <>
-                        <MarkdownContent content={msg.content} citations={msg.citations ?? []} />
+                        <MarkdownContent
+                          content={msg.content}
+                          citations={msg.citations ?? []}
+                          onCiteClick={(c) =>
+                            setCitationModal({ filename: c.filename, cites: [c] })
+                          }
+                        />
                         {isStreaming && <span className="caret" />}
+
+                        {/* 错误提示条 + 重试 */}
+                        {msg.error && !isStreaming && (
+                          <div className="msg-error">
+                            <span className="msg-error-text">⚠️ {msg.error}</span>
+                            <button
+                              type="button"
+                              className="retry-btn"
+                              onClick={retry}
+                            >
+                              ↻ 重试
+                            </button>
+                          </div>
+                        )}
+
                         {/* 渲染引用来源（按文件名去重展示） */}
-                        {groupedCitations.length > 0 && (
+                        {!msg.error && groupedCitations.length > 0 && (
                           <div className="citations">
                             <span className="citations-label">📎 参考来源</span>
                             {groupedCitations.map(([filename, cites]) => (
@@ -795,7 +941,9 @@ function App() {
                             ))}
                           </div>
                         )}
-                        {!isStreaming && (
+
+                        {/* 工具行（继续生成 / 复制） */}
+                        {!isStreaming && !msg.error && (
                           <div className="msg-tools">
                             {isInterrupted && isLast && (
                               <button
